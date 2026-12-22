@@ -46,7 +46,7 @@
 Требуется **Node.js 20+**.
 
 ```powershell
-git clone <url-репозитория>
+git clone https://github.com/Vlad-Vershinin/top-journal-mcp.git
 cd top-journal-mcp
 npm install
 npm run build

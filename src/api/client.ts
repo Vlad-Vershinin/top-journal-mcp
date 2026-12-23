@@ -262,6 +262,60 @@ export class TopJournalClient {
     return Array.isArray(data) ? data : [];
   }
 
+  async getAllHomeworkPages(params: {
+    status: HomeworkStatusCode;
+    type: HomeworkTypeCode;
+    maxPages?: number;
+    delayMs?: number;
+    maxRetries?: number;
+  }): Promise<{ items: RawHomeworkItem[]; scannedPages: number; truncated: boolean }> {
+    const maxPages = params.maxPages ?? 150;
+    const delayMs = params.delayMs ?? 300;
+    const maxRetries = params.maxRetries ?? 4;
+    const byId = new Map<number, RawHomeworkItem>();
+    let scannedPages = 0;
+    let truncated = true;
+
+    for (let page = 1; page <= maxPages; page++) {
+      let pageItems: RawHomeworkItem[] | null = null;
+      for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+        try {
+          pageItems = await this.getHomeworkList({
+            status: params.status,
+            type: params.type,
+            page,
+          });
+          break;
+        } catch (err) {
+          const isRateLimit = err instanceof TopJournalApiError && err.status === 429;
+          if (isRateLimit && attempt <= maxRetries) {
+            await sleep(2000 * attempt);
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      scannedPages = page;
+      if (!pageItems || pageItems.length === 0) {
+        truncated = false;
+        break;
+      }
+
+      for (const item of pageItems) {
+        if (typeof item.id === "number") {
+          byId.set(item.id, item);
+        }
+      }
+
+      if (delayMs > 0 && page < maxPages) {
+        await sleep(delayMs);
+      }
+    }
+
+    return { items: [...byId.values()], scannedPages, truncated };
+  }
+
   async getHomeworkCount(type: HomeworkTypeCode = 0): Promise<RawHomeworkCounter[]> {
     const { data } = await this.requestJson<RawHomeworkCounter[]>(
       `/count/homework?type=${type}`
@@ -424,6 +478,10 @@ export class TopJournalClient {
     const { data } = await this.requestJson<unknown[]>("/reviews/index/list");
     return Array.isArray(data) ? data : [];
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function extractErrorMessage(body: unknown): string | null {

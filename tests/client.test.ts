@@ -107,4 +107,41 @@ describe("TopJournalClient", () => {
 
     await expect(client.getUserInfo()).rejects.toBeInstanceOf(TopJournalApiError);
   });
+
+  it("scans all homework pages with deduplication and 429 retry", async () => {
+    let page2Calls = 0;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      const page = Number(url.searchParams.get("page"));
+      if (page === 1) {
+        return jsonResponse([{ id: 101, name_spec: "Math" }, { id: 102, name_spec: "CS" }]);
+      }
+      if (page === 2) {
+        page2Calls += 1;
+        if (page2Calls === 1) {
+          return jsonResponse({ message: "Rate limit exceeded." }, 429);
+        }
+        return jsonResponse([{ id: 102, name_spec: "CS" }, { id: 103, name_spec: "PM" }]);
+      }
+      return jsonResponse([]);
+    }) as unknown as typeof fetch;
+
+    const client = new TopJournalClient(
+      makeConfig({ token: "static-jwt", username: undefined, password: undefined }),
+      mockFetch
+    );
+
+    const res = await client.getAllHomeworkPages({
+      status: 1,
+      type: 0,
+      maxPages: 5,
+      delayMs: 0,
+      maxRetries: 2,
+    });
+
+    expect(page2Calls).toBe(2);
+    expect(res.scannedPages).toBe(3);
+    expect(res.truncated).toBe(false);
+    expect(res.items.map((x) => x.id)).toEqual([101, 102, 103]);
+  });
 });

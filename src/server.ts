@@ -232,11 +232,22 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
           .int()
           .min(1)
           .default(1)
-          .describe("Page number for paginated results (ignored when fetching all pages; defaults to 1)."),
+          .describe("Page number for paginated results (6 items/page; ignored when all_pages=true; defaults to 1)."),
+        all_pages: z
+          .boolean()
+          .default(false)
+          .describe("When true, sequentially scans all pages with rate-limit retry so older assignments and subject filters match across full history."),
+        max_pages: z
+          .number()
+          .int()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe("Optional upper limit of pages to scan per status when all_pages=true (defaults to 150)."),
         subject: z
           .string()
           .optional()
-          .describe("Optional case-insensitive substring filter by subject name."),
+          .describe("Optional case-insensitive substring filter by subject name. With all_pages=false it only filters the requested page."),
       },
       annotations: {
         readOnlyHint: true,
@@ -244,41 +255,87 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
         openWorldHint: true,
       },
     },
-    async ({ status, type, page, subject }) => {
+    async ({ status, type, page, all_pages, max_pages, subject }) => {
       try {
         const typeCode = homeworkTypeToCode(type);
         let items: NormalizedHomework[];
+        let scannedPages: number | undefined;
+        let truncated: boolean | undefined;
 
         if (status === "all") {
           const buckets: HomeworkStatusName[] = ["active", "overdue", "pending", "checked"];
-          const settled = await Promise.allSettled(
-            buckets.map(async (bucket) => {
-              const code = homeworkStatusToCode(bucket);
-              const raw = await client.getHomeworkList({ status: code, type: typeCode, page });
-              return normalizeHomework(raw, code);
-            })
-          );
           const merged = new Map<number, NormalizedHomework>();
-          for (const res of settled) {
-            if (res.status === "fulfilled") {
-              for (const hw of res.value) {
+
+          if (all_pages) {
+            scannedPages = 0;
+            truncated = false;
+            for (const bucket of buckets) {
+              const code = homeworkStatusToCode(bucket);
+              const result = await client.getAllHomeworkPages({
+                status: code,
+                type: typeCode,
+                maxPages: max_pages,
+              });
+              scannedPages += result.scannedPages;
+              if (result.truncated) truncated = true;
+              for (const hw of normalizeHomework(result.items, code)) {
                 merged.set(hw.id, hw);
+              }
+            }
+          } else {
+            const settled = await Promise.allSettled(
+              buckets.map(async (bucket) => {
+                const code = homeworkStatusToCode(bucket);
+                const raw = await client.getHomeworkList({ status: code, type: typeCode, page });
+                return normalizeHomework(raw, code);
+              })
+            );
+            for (const res of settled) {
+              if (res.status === "fulfilled") {
+                for (const hw of res.value) {
+                  merged.set(hw.id, hw);
+                }
               }
             }
           }
           items = [...merged.values()];
         } else {
           const code = homeworkStatusToCode(status);
-          const raw = await client.getHomeworkList({ status: code, type: typeCode, page });
-          items = normalizeHomework(raw, code);
+          if (all_pages) {
+            const result = await client.getAllHomeworkPages({
+              status: code,
+              type: typeCode,
+              maxPages: max_pages,
+            });
+            scannedPages = result.scannedPages;
+            truncated = result.truncated;
+            items = normalizeHomework(result.items, code);
+          } else {
+            const raw = await client.getHomeworkList({ status: code, type: typeCode, page });
+            items = normalizeHomework(raw, code);
+          }
         }
 
-        if (subject?.trim()) {
-          const needle = subject.trim().toLowerCase();
+        const hasSubjectFilter = Boolean(subject?.trim());
+        if (hasSubjectFilter) {
+          const needle = subject!.trim().toLowerCase();
           items = items.filter((item) => item.subject.toLowerCase().includes(needle));
         }
 
-        return ok({ status, type, page, count: items.length, items });
+        return ok({
+          status,
+          type,
+          page: all_pages ? null : page,
+          allPages: all_pages,
+          ...(scannedPages !== undefined ? { scannedPages, truncated } : {}),
+          ...(hasSubjectFilter && !all_pages
+            ? {
+                note: `Filtered on page ${page} only (API returns ~6 items/page). Pass all_pages=true to scan full history.`,
+              }
+            : {}),
+          count: items.length,
+          items,
+        });
       } catch (error) {
         return fail(error);
       }

@@ -303,4 +303,35 @@ describe("TopJournalClient", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("passes spec_id to both /count/homework and /homework/operations/list", async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const urlStr = String(input);
+      requestedUrls.push(urlStr);
+      if (urlStr.includes("/count/homework")) {
+        return jsonResponse([{ counter_type: 1, counter: 2 }]);
+      }
+      return jsonResponse([{ id: 501, id_spec: 292 }, { id: 502, id_spec: 292 }]);
+    }) as unknown as typeof fetch;
+
+    const client = new TopJournalClient(
+      makeConfig({ token: "static-jwt", username: undefined, password: undefined }),
+      mockFetch
+    );
+
+    const res = await client.getAllHomeworkPages({
+      status: 1,
+      type: 0,
+      specId: 292,
+      delayMs: 0,
+    });
+
+    expect(res.items.map((x) => x.id)).toEqual([501, 502]);
+    expect(res.truncated).toBe(false);
+    expect(requestedUrls).toEqual([
+      "https://msapi.top-academy.ru/api/v2/count/homework?type=0&spec_id=292",
+      "https://msapi.top-academy.ru/api/v2/homework/operations/list?page=1&status=1&type=0&spec_id=292",
+    ]);
+  });
 });

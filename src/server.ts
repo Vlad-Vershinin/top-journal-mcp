@@ -248,7 +248,13 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
         subject: z
           .string()
           .optional()
-          .describe("Optional case-insensitive substring filter by subject name. With all_pages=false it only filters the requested page."),
+          .describe("Optional case-insensitive substring filter by subject name. Automatically resolves matching spec_id(s) via server-side filtering when possible for much faster scans."),
+        spec_id: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Optional server-side subject ID filter (spec_id). Much faster than scanning all subjects."),
         max_mark: z
           .number()
           .int()
@@ -267,25 +273,53 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
         openWorldHint: true,
       },
     },
-    async ({ status, type, page, all_pages, max_pages, subject, max_mark, empty_submission_only }) => {
+    async ({ status, type, page, all_pages, max_pages, subject, spec_id, max_mark, empty_submission_only }) => {
       try {
         const typeCode = homeworkTypeToCode(type);
         let items: NormalizedHomework[];
         let scannedPages: number | undefined;
         let truncated: boolean | undefined;
 
-        if (status === "all") {
-          const buckets: HomeworkStatusName[] = ["active", "overdue", "pending", "checked"];
-          const merged = new Map<number, NormalizedHomework>();
+        // Resolve server-side spec_id list: explicit spec_id, or auto-resolved from subject via student-visits.
+        let specIds: Array<number | undefined> = [spec_id];
+        let resolvedSpecIds: number[] | undefined;
+        if (spec_id === undefined && subject?.trim()) {
+          try {
+            const needle = subject.trim().toLowerCase();
+            const visits = await client.getStudentVisits();
+            const matched = new Set<number>();
+            for (const v of visits) {
+              if (
+                typeof v.spec_id === "number" &&
+                typeof v.spec_name === "string" &&
+                v.spec_name.toLowerCase().includes(needle)
+              ) {
+                matched.add(v.spec_id);
+              }
+            }
+            if (matched.size > 0 && matched.size <= 10) {
+              resolvedSpecIds = [...matched];
+              specIds = resolvedSpecIds;
+            }
+          } catch {
+            // Fall back to unfiltered scan + client-side subject filter.
+          }
+        }
 
-          if (all_pages) {
-            scannedPages = 0;
-            truncated = false;
+        const buckets: HomeworkStatusName[] =
+          status === "all" ? ["active", "overdue", "pending", "checked"] : [status];
+        const merged = new Map<number, NormalizedHomework>();
+
+        if (all_pages) {
+          scannedPages = 0;
+          truncated = false;
+          for (const sid of specIds) {
             for (const bucket of buckets) {
               const code = homeworkStatusToCode(bucket);
               const result = await client.getAllHomeworkPages({
                 status: code,
                 type: typeCode,
+                specId: sid,
                 maxPages: max_pages,
               });
               scannedPages += result.scannedPages;
@@ -294,42 +328,35 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
                 merged.set(hw.id, hw);
               }
             }
-          } else {
-            const settled = await Promise.allSettled(
-              buckets.map(async (bucket) => {
-                const code = homeworkStatusToCode(bucket);
-                const raw = await client.getHomeworkList({ status: code, type: typeCode, page });
-                return normalizeHomework(raw, code);
-              })
-            );
-            for (const res of settled) {
-              if (res.status === "fulfilled") {
-                for (const hw of res.value) {
-                  merged.set(hw.id, hw);
-                }
+          }
+        } else {
+          const tasks = specIds.flatMap((sid) =>
+            buckets.map(async (bucket) => {
+              const code = homeworkStatusToCode(bucket);
+              const raw = await client.getHomeworkList({
+                status: code,
+                type: typeCode,
+                page,
+                specId: sid,
+              });
+              return normalizeHomework(raw, code);
+            })
+          );
+          const settled = await Promise.allSettled(tasks);
+          for (const res of settled) {
+            if (res.status === "fulfilled") {
+              for (const hw of res.value) {
+                merged.set(hw.id, hw);
               }
             }
           }
-          items = [...merged.values()];
-        } else {
-          const code = homeworkStatusToCode(status);
-          if (all_pages) {
-            const result = await client.getAllHomeworkPages({
-              status: code,
-              type: typeCode,
-              maxPages: max_pages,
-            });
-            scannedPages = result.scannedPages;
-            truncated = result.truncated;
-            items = normalizeHomework(result.items, code);
-          } else {
-            const raw = await client.getHomeworkList({ status: code, type: typeCode, page });
-            items = normalizeHomework(raw, code);
-          }
         }
+        items = [...merged.values()];
 
         const hasClientFilter = Boolean(
-          subject?.trim() || max_mark !== undefined || empty_submission_only
+          (subject?.trim() && !resolvedSpecIds) ||
+            max_mark !== undefined ||
+            empty_submission_only
         );
         items = filterHomework(items, {
           subject,
@@ -342,6 +369,8 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
           type,
           page: all_pages ? null : page,
           allPages: all_pages,
+          ...(spec_id !== undefined ? { specId: spec_id } : {}),
+          ...(resolvedSpecIds ? { resolvedSpecIds } : {}),
           ...(scannedPages !== undefined ? { scannedPages, truncated } : {}),
           ...(hasClientFilter && !all_pages
             ? {
@@ -363,12 +392,18 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
     {
       title: "Get Homework Counters",
       description:
-        "Get counts of homework or lab assignments grouped by status (active, overdue, pending, checked).",
+        "Get counts of homework or lab assignments grouped by status (active, overdue, pending, checked), optionally filtered by spec_id.",
       inputSchema: {
         type: z
           .enum(["homework", "lab"])
           .default("homework")
           .describe("Assignment type: 'homework' or 'lab'."),
+        spec_id: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Optional server-side subject ID filter (spec_id)."),
       },
       annotations: {
         readOnlyHint: true,
@@ -376,9 +411,9 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
         openWorldHint: true,
       },
     },
-    async ({ type }) => {
+    async ({ type, spec_id }) => {
       try {
-        const raw = await client.getHomeworkCount(homeworkTypeToCode(type));
+        const raw = await client.getHomeworkCount(homeworkTypeToCode(type), spec_id);
         const byStatus: Record<string, number> = {};
         const names: Record<number, string> = {
           0: "overdue",

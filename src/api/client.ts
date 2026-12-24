@@ -330,10 +330,12 @@ export class TopJournalClient {
     status: HomeworkStatusCode;
     type: HomeworkTypeCode;
     page?: number;
+    specId?: number;
   }): Promise<RawHomeworkItem[]> {
     const page = params.page ?? 1;
+    const specQuery = params.specId !== undefined ? `&spec_id=${params.specId}` : "";
     const { data } = await this.requestJson<RawHomeworkItem[]>(
-      `/homework/operations/list?page=${page}&status=${params.status}&type=${params.type}`
+      `/homework/operations/list?page=${page}&status=${params.status}&type=${params.type}${specQuery}`
     );
     return Array.isArray(data) ? data : [];
   }
@@ -341,6 +343,7 @@ export class TopJournalClient {
   async getAllHomeworkPages(params: {
     status: HomeworkStatusCode;
     type: HomeworkTypeCode;
+    specId?: number;
     maxPages?: number;
     delayMs?: number;
   }): Promise<{ items: RawHomeworkItem[]; scannedPages: number; truncated: boolean }> {
@@ -352,7 +355,7 @@ export class TopJournalClient {
 
     let expectedTotal: number | null = null;
     try {
-      const counters = await this.getHomeworkCount(params.type);
+      const counters = await this.getHomeworkCount(params.type, params.specId);
       const match = counters.find((c) => c.counter_type === params.status);
       if (match && typeof match.counter === "number" && match.counter >= 0) {
         expectedTotal = match.counter;
@@ -370,6 +373,7 @@ export class TopJournalClient {
         status: params.status,
         type: params.type,
         page,
+        specId: params.specId,
       });
 
       scannedPages = page;
@@ -406,9 +410,10 @@ export class TopJournalClient {
     return { items: [...byId.values()], scannedPages, truncated };
   }
 
-  async getHomeworkCount(type: HomeworkTypeCode = 0): Promise<RawHomeworkCounter[]> {
+  async getHomeworkCount(type: HomeworkTypeCode = 0, specId?: number): Promise<RawHomeworkCounter[]> {
+    const specQuery = specId !== undefined ? `&spec_id=${specId}` : "";
     const { data } = await this.requestJson<RawHomeworkCounter[]>(
-      `/count/homework?type=${type}`
+      `/count/homework?type=${type}${specQuery}`
     );
     return Array.isArray(data) ? data : [];
   }

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_USER_AGENT, type TopJournalConfig } from "../config.js";
+import { detectFileInfo, type DetectionSource } from "../file-utils.js";
 import { parseSpentTime } from "../formatters.js";
 import type {
   HomeworkStatusCode,
@@ -15,6 +16,8 @@ import type {
   RawStudentVisit,
   RawUserInfo,
 } from "../types.js";
+
+const MAX_RETRY_AFTER_MS = 60_000;
 
 export class TopJournalApiError extends Error {
   readonly status: number;
@@ -37,16 +40,32 @@ export interface SubmitHomeworkParams {
   spentTime?: string;
 }
 
+export interface DownloadFileResult {
+  savedPath: string;
+  sizeBytes: number;
+  contentType: string | null;
+  detectedExtension: string | null;
+  detectedBy: DetectionSource;
+}
+
 export class TopJournalClient {
   private readonly config: TopJournalConfig;
   private readonly fetchImpl: typeof fetch;
+  private readonly maxConcurrency: number;
+  private readonly maxRateLimitRetries: number;
+  private readonly rateLimitBaseDelayMs: number;
   private accessToken: string | null;
   private loginPromise: Promise<string> | null = null;
+  private activeRequests = 0;
+  private readonly waitQueue: Array<() => void> = [];
 
   constructor(config: TopJournalConfig, fetchImpl: typeof fetch = fetch) {
     this.config = config;
     this.fetchImpl = fetchImpl;
     this.accessToken = config.token ?? null;
+    this.maxConcurrency = Math.max(1, config.maxConcurrency ?? 3);
+    this.maxRateLimitRetries = Math.max(0, config.maxRateLimitRetries ?? 4);
+    this.rateLimitBaseDelayMs = Math.max(0, config.rateLimitBaseDelayMs ?? 1_500);
   }
 
   private getBaseHeaders(): Record<string, string> {
@@ -60,6 +79,22 @@ export class TopJournalClient {
 
   private canLoginWithCredentials(): boolean {
     return Boolean(this.config.username && this.config.password);
+  }
+
+  private async runWithConcurrencyLimit<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.activeRequests >= this.maxConcurrency) {
+      await new Promise<void>((resolve) => {
+        this.waitQueue.push(resolve);
+      });
+    }
+    this.activeRequests += 1;
+    try {
+      return await fn();
+    } finally {
+      this.activeRequests -= 1;
+      const next = this.waitQueue.shift();
+      if (next) next();
+    }
   }
 
   private async ensureToken(forceRefresh = false): Promise<string> {
@@ -174,41 +209,82 @@ export class TopJournalClient {
     }
   }
 
+  private computeRateLimitDelayMs(response: Response, attempt: number): number {
+    const retryAfter = response.headers.get("retry-after");
+    if (retryAfter) {
+      const seconds = Number(retryAfter.trim());
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        return Math.min(Math.round(seconds * 1000), MAX_RETRY_AFTER_MS);
+      }
+      const dateMs = Date.parse(retryAfter);
+      if (Number.isFinite(dateMs)) {
+        const diff = dateMs - Date.now();
+        if (diff > 0) {
+          return Math.min(diff, MAX_RETRY_AFTER_MS);
+        }
+      }
+    }
+    return Math.min(this.rateLimitBaseDelayMs * attempt, MAX_RETRY_AFTER_MS);
+  }
+
+  private async executeAuthedFetch(
+    url: string,
+    init: {
+      method?: "GET" | "POST" | "DELETE";
+      jsonBody?: unknown;
+      formDataFactory?: () => Promise<FormData>;
+    } = {},
+    allowAuthRetry = true,
+    rateLimitAttempt = 0
+  ): Promise<Response> {
+    const response = await this.runWithConcurrencyLimit(async () => {
+      const token = await this.ensureToken(false);
+      const headers: Record<string, string> = {
+        ...this.getBaseHeaders(),
+        Authorization: `Bearer ${token}`,
+      };
+
+      let body: BodyInit | undefined;
+      if (init.formDataFactory) {
+        body = await init.formDataFactory();
+        // Do not set Content-Type manually so fetch sets multipart/form-data with boundary.
+      } else if (init.jsonBody !== undefined) {
+        headers["Content-Type"] = "application/json";
+        body = JSON.stringify(init.jsonBody);
+      }
+
+      return this.fetchWithTimeout(url, {
+        method: init.method ?? "GET",
+        headers,
+        body,
+      });
+    });
+
+    if (response.status === 429 && rateLimitAttempt < this.maxRateLimitRetries) {
+      const delayMs = this.computeRateLimitDelayMs(response, rateLimitAttempt + 1);
+      if (delayMs > 0) {
+        await sleep(delayMs);
+      }
+      return this.executeAuthedFetch(url, init, allowAuthRetry, rateLimitAttempt + 1);
+    }
+
+    if ((response.status === 401 || response.status === 403) && allowAuthRetry && this.canLoginWithCredentials()) {
+      await this.ensureToken(true);
+      return this.executeAuthedFetch(url, init, false, rateLimitAttempt);
+    }
+
+    return response;
+  }
+
   private async requestJson<T>(
     endpoint: string,
     init: {
       method?: "GET" | "POST" | "DELETE";
       jsonBody?: unknown;
       formDataFactory?: () => Promise<FormData>;
-    } = {},
-    allowRetry = true
+    } = {}
   ): Promise<{ status: number; data: T }> {
-    const token = await this.ensureToken(false);
-    const headers: Record<string, string> = {
-      ...this.getBaseHeaders(),
-      Authorization: `Bearer ${token}`,
-    };
-
-    let body: BodyInit | undefined;
-    if (init.formDataFactory) {
-      body = await init.formDataFactory();
-      // Do not set Content-Type manually so fetch sets multipart/form-data with boundary.
-    } else if (init.jsonBody !== undefined) {
-      headers["Content-Type"] = "application/json";
-      body = JSON.stringify(init.jsonBody);
-    }
-
-    const response = await this.fetchWithTimeout(`${this.config.baseUrl}${endpoint}`, {
-      method: init.method ?? "GET",
-      headers,
-      body,
-    });
-
-    if ((response.status === 401 || response.status === 403) && allowRetry && this.canLoginWithCredentials()) {
-      await this.ensureToken(true);
-      return this.requestJson<T>(endpoint, init, false);
-    }
-
+    const response = await this.executeAuthedFetch(`${this.config.baseUrl}${endpoint}`, init);
     const parsed = await this.parseBody(response);
     if (!response.ok) {
       const serverMessage = extractErrorMessage(parsed);
@@ -267,34 +343,34 @@ export class TopJournalClient {
     type: HomeworkTypeCode;
     maxPages?: number;
     delayMs?: number;
-    maxRetries?: number;
   }): Promise<{ items: RawHomeworkItem[]; scannedPages: number; truncated: boolean }> {
     const maxPages = params.maxPages ?? 150;
     const delayMs = params.delayMs ?? 300;
-    const maxRetries = params.maxRetries ?? 4;
     const byId = new Map<number, RawHomeworkItem>();
     let scannedPages = 0;
     let truncated = true;
 
-    for (let page = 1; page <= maxPages; page++) {
-      let pageItems: RawHomeworkItem[] | null = null;
-      for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
-        try {
-          pageItems = await this.getHomeworkList({
-            status: params.status,
-            type: params.type,
-            page,
-          });
-          break;
-        } catch (err) {
-          const isRateLimit = err instanceof TopJournalApiError && err.status === 429;
-          if (isRateLimit && attempt <= maxRetries) {
-            await sleep(2000 * attempt);
-            continue;
-          }
-          throw err;
-        }
+    let expectedTotal: number | null = null;
+    try {
+      const counters = await this.getHomeworkCount(params.type);
+      const match = counters.find((c) => c.counter_type === params.status);
+      if (match && typeof match.counter === "number" && match.counter >= 0) {
+        expectedTotal = match.counter;
       }
+    } catch {
+      // Counter lookup is a best-effort optimization; fall back to added === 0 stop condition.
+    }
+
+    if (expectedTotal === 0) {
+      return { items: [], scannedPages: 0, truncated: false };
+    }
+
+    for (let page = 1; page <= maxPages; page++) {
+      const pageItems = await this.getHomeworkList({
+        status: params.status,
+        type: params.type,
+        page,
+      });
 
       scannedPages = page;
       if (!pageItems || pageItems.length === 0) {
@@ -302,10 +378,24 @@ export class TopJournalClient {
         break;
       }
 
+      let added = 0;
       for (const item of pageItems) {
         if (typeof item.id === "number") {
+          if (!byId.has(item.id)) {
+            added += 1;
+          }
           byId.set(item.id, item);
         }
+      }
+
+      if (added === 0) {
+        truncated = false;
+        break;
+      }
+
+      if (expectedTotal !== null && byId.size >= expectedTotal) {
+        truncated = false;
+        break;
       }
 
       if (delayMs > 0 && page < maxPages) {
@@ -373,20 +463,13 @@ export class TopJournalClient {
     fileUrl: string;
     destinationPath?: string;
     fileNameHint?: string;
-  }): Promise<{ savedPath: string; sizeBytes: number; contentType: string | null }> {
+  }): Promise<DownloadFileResult> {
     const parsedUrl = new URL(params.fileUrl);
     if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
       throw new Error(`Unsupported URL protocol: ${parsedUrl.protocol}`);
     }
 
-    const token = await this.ensureToken(false);
-    const response = await this.fetchWithTimeout(params.fileUrl, {
-      method: "GET",
-      headers: {
-        ...this.getBaseHeaders(),
-        Authorization: `Bearer ${token}`,
-      },
-    });
+    const response = await this.executeAuthedFetch(params.fileUrl, { method: "GET" });
 
     if (!response.ok) {
       throw new TopJournalApiError(
@@ -398,6 +481,9 @@ export class TopJournalClient {
 
     const arrayBuffer = await response.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
+    const contentType = response.headers.get("content-type");
+    const contentDisposition = response.headers.get("content-disposition");
+    const detected = detectFileInfo(buffer, contentDisposition, contentType);
 
     let targetPath: string;
     if (params.destinationPath) {
@@ -406,7 +492,11 @@ export class TopJournalClient {
       const urlName = decodeURIComponent(
         parsedUrl.pathname.split("/").filter(Boolean).pop() || "homework-file"
       );
-      const safeName = (params.fileNameHint || urlName).replace(/[<>:"/\\|?*]/g, "_");
+      const rawName = params.fileNameHint?.trim() || detected.fileNameFromHeader || urlName;
+      let safeName = rawName.replace(/[<>:"/\\|?*]/g, "_");
+      if (!path.extname(safeName) && detected.extension) {
+        safeName += detected.extension;
+      }
       targetPath = path.join(this.config.downloadDir, safeName);
     }
 
@@ -416,7 +506,9 @@ export class TopJournalClient {
     return {
       savedPath: targetPath,
       sizeBytes: buffer.byteLength,
-      contentType: response.headers.get("content-type"),
+      contentType,
+      detectedExtension: detected.extension,
+      detectedBy: detected.detectedBy,
     };
   }
 

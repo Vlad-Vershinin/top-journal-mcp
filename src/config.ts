@@ -14,6 +14,19 @@ export interface TopJournalConfig {
   token?: string;
   downloadDir: string;
   timeoutMs: number;
+  maxConcurrency?: number;
+  maxRateLimitRetries?: number;
+  rateLimitBaseDelayMs?: number;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): TopJournalConfig {
@@ -23,8 +36,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): TopJournalConf
   const password = env.TOP_JOURNAL_PASSWORD?.trim() || undefined;
   const token = env.TOP_JOURNAL_TOKEN?.trim() || undefined;
   const downloadDir = path.resolve(env.TOP_JOURNAL_DOWNLOAD_DIR?.trim() || "./downloads");
-  const parsedTimeout = Number(env.TOP_JOURNAL_TIMEOUT_MS);
-  const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 20_000;
+  const timeoutMs = parsePositiveInt(env.TOP_JOURNAL_TIMEOUT_MS, 20_000);
+  const maxConcurrency = parsePositiveInt(env.TOP_JOURNAL_MAX_CONCURRENCY, 3);
+  const maxRateLimitRetries = parseNonNegativeInt(env.TOP_JOURNAL_MAX_429_RETRIES, 4);
+  const rateLimitBaseDelayMs = parseNonNegativeInt(env.TOP_JOURNAL_429_BASE_DELAY_MS, 1_500);
 
   return {
     baseUrl,
@@ -34,5 +49,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): TopJournalConf
     token,
     downloadDir,
     timeoutMs,
+    maxConcurrency,
+    maxRateLimitRetries,
+    rateLimitBaseDelayMs,
   };
 }

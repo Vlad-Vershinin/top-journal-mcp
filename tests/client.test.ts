@@ -13,6 +13,9 @@ function makeConfig(overrides: Partial<TopJournalConfig> = {}): TopJournalConfig
     password: "secret",
     downloadDir: path.join(os.tmpdir(), "top-journal-mcp-test-downloads"),
     timeoutMs: 5_000,
+    maxConcurrency: 3,
+    maxRateLimitRetries: 3,
+    rateLimitBaseDelayMs: 0,
     ...overrides,
   };
 }
@@ -136,12 +139,168 @@ describe("TopJournalClient", () => {
       type: 0,
       maxPages: 5,
       delayMs: 0,
-      maxRetries: 2,
     });
 
     expect(page2Calls).toBe(2);
     expect(res.scannedPages).toBe(3);
     expect(res.truncated).toBe(false);
     expect(res.items.map((x) => x.id)).toEqual([101, 102, 103]);
+  });
+
+  it("stops getAllHomeworkPages cleanly when API keeps repeating the last page (added === 0)", async () => {
+    const requestedPages: number[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/count/homework")) {
+        return jsonResponse([], 200);
+      }
+      const page = Number(url.searchParams.get("page"));
+      requestedPages.push(page);
+      if (page === 1) {
+        return jsonResponse([{ id: 1 }, { id: 2 }]);
+      }
+      // API repeats page 2 forever instead of returning []
+      return jsonResponse([{ id: 3 }, { id: 4 }]);
+    }) as unknown as typeof fetch;
+
+    const client = new TopJournalClient(
+      makeConfig({ token: "static-jwt", username: undefined, password: undefined }),
+      mockFetch
+    );
+
+    const res = await client.getAllHomeworkPages({
+      status: 0,
+      type: 0,
+      maxPages: 10,
+      delayMs: 0,
+    });
+
+    expect(requestedPages).toEqual([1, 2, 3]);
+    expect(res.scannedPages).toBe(3);
+    expect(res.truncated).toBe(false);
+    expect(res.items.map((x) => x.id)).toEqual([1, 2, 3, 4]);
+  });
+
+  it("stops getAllHomeworkPages immediately when byId.size reaches getHomeworkCount", async () => {
+    const requestedPages: number[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/count/homework")) {
+        return jsonResponse([{ counter_type: 0, counter: 4 }]);
+      }
+      const page = Number(url.searchParams.get("page"));
+      requestedPages.push(page);
+      if (page === 1) return jsonResponse([{ id: 10 }, { id: 11 }]);
+      return jsonResponse([{ id: 12 }, { id: 13 }]);
+    }) as unknown as typeof fetch;
+
+    const client = new TopJournalClient(
+      makeConfig({ token: "static-jwt", username: undefined, password: undefined }),
+      mockFetch
+    );
+
+    const res = await client.getAllHomeworkPages({
+      status: 0,
+      type: 0,
+      maxPages: 10,
+      delayMs: 0,
+    });
+
+    expect(requestedPages).toEqual([1, 2]);
+    expect(res.scannedPages).toBe(2);
+    expect(res.truncated).toBe(false);
+    expect(res.items.map((x) => x.id)).toEqual([10, 11, 12, 13]);
+  });
+
+  it("retries HTTP 429 in shared requestJson honoring Retry-After", async () => {
+    let calls = 0;
+    const mockFetch = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ message: "Too Many Requests" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "0" },
+        });
+      }
+      return jsonResponse({ student_id: 99, full_name: "Влад" });
+    }) as unknown as typeof fetch;
+
+    const client = new TopJournalClient(
+      makeConfig({ token: "static-jwt", username: undefined, password: undefined }),
+      mockFetch
+    );
+
+    const profile = await client.getUserInfo();
+    expect(calls).toBe(2);
+    expect(profile.student_id).toBe(99);
+  });
+
+  it("enforces maxConcurrency across simultaneous requests", async () => {
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const mockFetch = vi.fn(async () => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight -= 1;
+      return jsonResponse([]);
+    }) as unknown as typeof fetch;
+
+    const client = new TopJournalClient(
+      makeConfig({
+        token: "static-jwt",
+        username: undefined,
+        password: undefined,
+        maxConcurrency: 2,
+      }),
+      mockFetch
+    );
+
+    await Promise.all([
+      client.getFutureExams(),
+      client.getFutureExams(),
+      client.getFutureExams(),
+      client.getFutureExams(),
+      client.getFutureExams(),
+    ]);
+
+    expect(peakInFlight).toBeLessThanOrEqual(2);
+  });
+
+  it("auto-detects extension from magic bytes when downloading hash-named files", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "top-journal-dl-"));
+    const pdfBytes = Buffer.from("%PDF-1.7\nhello world", "ascii");
+
+    const mockFetch = vi.fn(async () => {
+      return new Response(pdfBytes, {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      const client = new TopJournalClient(
+        makeConfig({
+          token: "static-jwt",
+          username: undefined,
+          password: undefined,
+          downloadDir: tmpDir,
+        }),
+        mockFetch
+      );
+
+      const res = await client.downloadFile({
+        fileUrl: "https://journal.top-academy.ru/files/a1b2c3d4e5f6",
+      });
+
+      expect(path.basename(res.savedPath)).toBe("a1b2c3d4e5f6.pdf");
+      expect(res.detectedExtension).toBe(".pdf");
+      expect(res.detectedBy).toBe("magic-bytes");
+      const saved = await fs.readFile(res.savedPath);
+      expect(saved.equals(pdfBytes)).toBe(true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

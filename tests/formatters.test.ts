@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { detectFileInfo } from "../src/file-utils.js";
 import {
   computeAttendanceSummary,
   extractGrades,
+  filterHomework,
   getMonthRange,
   getWeekRange,
   normalizeHomework,
@@ -151,5 +153,88 @@ describe("formatters", () => {
     expect(parseSpentTime("1:30")).toEqual({ hours: "01", minutes: "30" });
     expect(parseSpentTime(undefined)).toEqual({ hours: "00", minutes: "00" });
     expect(() => parseSpentTime("01:75")).toThrow();
+  });
+
+  it("filters homework by maxMark and emptySubmissionOnly for closing debts", () => {
+    const items = normalizeHomework([
+      {
+        id: 23400,
+        name_spec: "ПМ.01",
+        theme: "Авто-единица",
+        status: 1,
+        homework_stud: { id: 1, mark: 1, stud_answer: null, filename: null, file_path: null },
+      },
+      {
+        id: 23401,
+        name_spec: "ПМ.01",
+        theme: "Реальная сдача на 1",
+        status: 1,
+        homework_stud: { id: 2, mark: 1, stud_answer: "Вот решение" },
+      },
+      {
+        id: 23402,
+        name_spec: "ПМ.01",
+        theme: "Хорошая оценка",
+        status: 1,
+        homework_stud: { id: 3, mark: 11, stud_answer: "Готово" },
+      },
+      {
+        id: 23403,
+        name_spec: "ПМ.01",
+        theme: "Ещё не сдано",
+        status: 3,
+        homework_stud: null,
+      },
+    ]);
+
+    const autoOnes = filterHomework(items, { maxMark: 1, emptySubmissionOnly: true });
+    expect(autoOnes.map((x) => x.id)).toEqual([23400]);
+
+    const allLowMarks = filterHomework(items, { maxMark: 1 });
+    expect(allLowMarks.map((x) => x.id)).toEqual([23400, 23401]);
+  });
+
+  it("detects file extensions from Content-Disposition and magic bytes", () => {
+    const pdf = Buffer.from("%PDF-1.4\n...", "ascii");
+    expect(detectFileInfo(pdf, null, "application/octet-stream")).toEqual({
+      fileNameFromHeader: null,
+      extension: ".pdf",
+      detectedBy: "magic-bytes",
+    });
+
+    const pptx = Buffer.concat([
+      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      Buffer.from("ppt/presentation.xml", "ascii"),
+    ]);
+    expect(detectFileInfo(pptx, null, null).extension).toBe(".pptx");
+
+    const docx = Buffer.concat([
+      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      Buffer.from("word/document.xml", "ascii"),
+    ]);
+    expect(detectFileInfo(docx, null, null).extension).toBe(".docx");
+
+    const xlsx = Buffer.concat([
+      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      Buffer.from("xl/workbook.xml", "ascii"),
+    ]);
+    expect(detectFileInfo(xlsx, null, null).extension).toBe(".xlsx");
+
+    const plainZip = Buffer.concat([
+      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      Buffer.from("src/index.ts", "ascii"),
+    ]);
+    expect(detectFileInfo(plainZip, null, null).extension).toBe(".zip");
+
+    const cd = detectFileInfo(
+      Buffer.from("hello"),
+      "attachment; filename*=UTF-8''%D0%9B%D0%B0%D0%B1%D0%B0_1.docx",
+      "application/octet-stream"
+    );
+    expect(cd).toEqual({
+      fileNameFromHeader: "Лаба_1.docx",
+      extension: ".docx",
+      detectedBy: "content-disposition",
+    });
   });
 });

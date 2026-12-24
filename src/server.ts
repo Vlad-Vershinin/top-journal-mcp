@@ -4,6 +4,7 @@ import { TopJournalApiError, TopJournalClient } from "./api/client.js";
 import {
   computeAttendanceSummary,
   extractGrades,
+  filterHomework,
   formatIsoDate,
   getMonthRange,
   getWeekRange,
@@ -215,7 +216,7 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
     {
       title: "Get Homework Assignments",
       description:
-        "List homework or lab assignments filtered by status ('active', 'overdue', 'pending', 'checked', 'deleted', or 'all') and optional subject substring.",
+        "List homework or lab assignments filtered by status ('active', 'overdue', 'pending', 'checked', 'deleted', or 'all'), subject substring, max_mark, or empty_submission_only (useful for finding auto-graded mark=1 debts: status='checked', all_pages=true, max_mark=1, empty_submission_only=true). Note: older assignments may return teacher='Самостоятельная работа' — check get_grades for the real teacher name.",
       inputSchema: {
         status: z
           .enum(["active", "overdue", "pending", "checked", "deleted", "all"])
@@ -236,7 +237,7 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
         all_pages: z
           .boolean()
           .default(false)
-          .describe("When true, sequentially scans all pages with rate-limit retry so older assignments and subject filters match across full history."),
+          .describe("When true, sequentially scans all pages with automatic 429 retry and early-stop until all items are collected."),
         max_pages: z
           .number()
           .int()
@@ -248,6 +249,17 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
           .string()
           .optional()
           .describe("Optional case-insensitive substring filter by subject name. With all_pages=false it only filters the requested page."),
+        max_mark: z
+          .number()
+          .int()
+          .min(0)
+          .max(12)
+          .optional()
+          .describe("Optional upper bound on graded submission mark (e.g. max_mark=1 to find failing/auto-graded 1s). Excludes ungraded items."),
+        empty_submission_only: z
+          .boolean()
+          .optional()
+          .describe("When true, keeps only items that have a submission record with neither answerText nor attached file (typical for auto-graded mark=1 debts)."),
       },
       annotations: {
         readOnlyHint: true,
@@ -255,7 +267,7 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
         openWorldHint: true,
       },
     },
-    async ({ status, type, page, all_pages, max_pages, subject }) => {
+    async ({ status, type, page, all_pages, max_pages, subject, max_mark, empty_submission_only }) => {
       try {
         const typeCode = homeworkTypeToCode(type);
         let items: NormalizedHomework[];
@@ -316,11 +328,14 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
           }
         }
 
-        const hasSubjectFilter = Boolean(subject?.trim());
-        if (hasSubjectFilter) {
-          const needle = subject!.trim().toLowerCase();
-          items = items.filter((item) => item.subject.toLowerCase().includes(needle));
-        }
+        const hasClientFilter = Boolean(
+          subject?.trim() || max_mark !== undefined || empty_submission_only
+        );
+        items = filterHomework(items, {
+          subject,
+          maxMark: max_mark,
+          emptySubmissionOnly: empty_submission_only,
+        });
 
         return ok({
           status,
@@ -328,7 +343,7 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
           page: all_pages ? null : page,
           allPages: all_pages,
           ...(scannedPages !== undefined ? { scannedPages, truncated } : {}),
-          ...(hasSubjectFilter && !all_pages
+          ...(hasClientFilter && !all_pages
             ? {
                 note: `Filtered on page ${page} only (API returns ~6 items/page). Pass all_pages=true to scan full history.`,
               }
@@ -390,7 +405,7 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
     {
       title: "Download Homework File",
       description:
-        "Download a homework task file or submitted file from its URL (from get_homework.taskFileUrl or submission.fileUrl) to the local disk.",
+        "Download a homework task file or submitted file from its URL (from get_homework.taskFileUrl or submission.fileUrl) to the local disk. Automatically detects the file extension from Content-Disposition or magic bytes (PDF, DOCX, PPTX, XLSX, ZIP, PNG, JPEG, etc.) when the URL has a hash filename without an extension.",
       inputSchema: {
         file_url: z.string().url().describe("Direct file URL returned by get_homework."),
         destination_path: z
@@ -431,7 +446,7 @@ export function createTopJournalServer(client: TopJournalClient): McpServer {
     {
       title: "Submit Homework Solution",
       description:
-        "Submit a homework solution with a text answer and/or a local file attachment. At least one of answer_text or file_path must be provided.",
+        "Submit a homework solution with a text answer and/or a local file attachment. At least one of answer_text or file_path must be provided. Notes: (1) Can overwrite an existing auto-graded mark=1 empty submission and reset mark to null; (2) POST /homework/operations/create does not echo spent_time back in the response.",
       inputSchema: {
         homework_id: z
           .number()

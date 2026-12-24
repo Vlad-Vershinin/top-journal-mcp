@@ -218,6 +218,47 @@ export function normalizeHomework(
   });
 }
 
+export interface HomeworkFilterOptions {
+  subject?: string;
+  maxMark?: number;
+  emptySubmissionOnly?: boolean;
+}
+
+export function isEmptySubmission(item: NormalizedHomework): boolean {
+  const sub = item.submission;
+  if (!sub) return false;
+  const hasAnswer = Boolean(sub.answerText?.trim());
+  const hasFile = Boolean(sub.fileName?.trim() || sub.fileUrl?.trim());
+  return !hasAnswer && !hasFile;
+}
+
+export function filterHomework(
+  items: NormalizedHomework[],
+  options: HomeworkFilterOptions
+): NormalizedHomework[] {
+  let result = items;
+
+  if (options.subject?.trim()) {
+    const needle = options.subject.trim().toLowerCase();
+    result = result.filter((item) => item.subject.toLowerCase().includes(needle));
+  }
+
+  if (options.maxMark !== undefined) {
+    result = result.filter(
+      (item) =>
+        item.submission !== null &&
+        item.submission.mark !== null &&
+        item.submission.mark <= options.maxMark!
+    );
+  }
+
+  if (options.emptySubmissionOnly) {
+    result = result.filter((item) => isEmptySubmission(item));
+  }
+
+  return result;
+}
+
 export function extractGrades(
   visits: RawStudentVisit[],
   options?: { subject?: string; dateFrom?: string; dateTo?: string }

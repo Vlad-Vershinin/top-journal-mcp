@@ -113,11 +113,16 @@
   | --- | --- | --- | --- |
   | `status` | `"active" \| "overdue" \| "pending" \| "checked" \| "deleted" \| "all"` | `"active"` | Статус: `active` (к выполнению), `overdue` (просроченные), `pending` (на проверке), `checked` (проверенные), `deleted` (удалённые), `all` (собирает `active` + `overdue` + `pending` + `checked`) |
   | `type` | `"homework" \| "lab"` | `"homework"` | Обычные ДЗ (`0`) или лабораторные (`1`) |
-  | `page` | `integer (>= 1)` | `1` | Номер страницы пагинации |
+  | `page` | `integer (>= 1)` | `1` | Номер страницы пагинации (~6 элементов/стр.; игнорируется при `all_pages=true`) |
+  | `all_pages` | `boolean` | `false` | Сканировать все страницы с авто-остановкой и 429-ретраем (нужно для поиска по всей истории) |
+  | `max_pages` | `integer (1..200)` | `150` | Верхний предел страниц на статус при `all_pages=true` |
   | `subject` | `string` | — | Регистронезависимый фильтр по подстроке названия предмета |
-- **Пример вызова:**
+  | `max_mark` | `integer (0..12)` | — | Оставить только оценённые работы с `submission.mark <= max_mark` (например `max_mark: 1` для поиска «единиц») |
+  | `empty_submission_only` | `boolean` | — | Оставить только работы с пустой сдачей (нет ни `answerText`, ни файла — типично для авто-единиц) |
+- **Примеры вызова:**
   ```json
   { "status": "active", "type": "homework", "subject": "C#" }
+  { "status": "checked", "all_pages": true, "max_mark": 1, "empty_submission_only": true }
   ```
 - **Ответ:**
   ```json
@@ -154,6 +159,7 @@
   }
   ```
   > `submission` равен `null`, если работа ещё не сдана. Для `submit_homework` нужен `items[].id`, а для `delete_homework_submission` — `items[].submission.submissionId`.
+  > В старых записях ДЗ сервер может возвращать `teacher: "Самостоятельная работа"` — реальное ФИО преподавателя по предмету можно посмотреть через `get_grades`.
 
 ---
 
@@ -182,14 +188,14 @@
 ---
 
 ### `download_homework_file`
-Скачивает файл-условие ДЗ (или файл сданного решения) по URL из `get_homework` на локальный диск.
+Скачивает файл-условие ДЗ (или файл сданного решения) по URL из `get_homework` на локальный диск. Если URL содержит хэш-имя без расширения, расширение автоматически определяется по заголовку `Content-Disposition`, magic bytes (`%PDF-`, OOXML `ppt/` → `.pptx`, `word/` → `.docx`, `xl/` → `.xlsx`, `.zip`, `.png`, `.jpg`, `.gif`, `.webp`, `.rar`, `.7z`) или `Content-Type`.
 
 - **Тип:** `write` (создаёт/перезаписывает файл на диске)
 - **Параметры:**
   | Параметр | Тип | Обязательный | Описание |
   | --- | --- | --- | --- |
   | `file_url` | `string (URL)` | да | Ссылка `taskFileUrl` или `submission.fileUrl` из `get_homework` |
-  | `destination_path` | `string` | нет | Локальный путь сохранения. По умолчанию `TOP_JOURNAL_DOWNLOAD_DIR/<имя_файла>` |
+  | `destination_path` | `string` | нет | Локальный путь сохранения. По умолчанию `TOP_JOURNAL_DOWNLOAD_DIR/<имя_файла>` (с автодобавлением расширения, если его нет) |
   | `file_name_hint` | `string` | нет | Имя файла, если `destination_path` не указан |
 - **Пример вызова:**
   ```json
@@ -203,7 +209,9 @@
   {
     "savedPath": "F:\\code\\mcp\\top-journal-mcp\\downloads\\aspnet_task_01.pdf",
     "sizeBytes": 124800,
-    "contentType": "application/pdf"
+    "contentType": "application/pdf",
+    "detectedExtension": ".pdf",
+    "detectedBy": "magic-bytes"
   }
   ```
 
@@ -239,6 +247,9 @@
     "response": ...
   }
   ```
+  > **Особенности API:**
+  > - `submit_homework` может перезаписать уже существующую пустую авто-оценённую сдачу (`mark: 1`, `answerText: null`) — при этом `mark` сбрасывается в `null`, и работа переходит на проверку преподавателю.
+  > - Эндпоинт `POST /homework/operations/create` не возвращает переданное `spent_time` обратно в теле ответа.
 
 ---
 
